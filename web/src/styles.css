@@ -80,6 +80,41 @@ body,
   flex-wrap: wrap;
 }
 
+/* World Switcher Tab Bar */
+.world-tabs {
+  display: inline-flex;
+  border: 1px solid var(--ink);
+  margin-top: 10px;
+}
+
+.world-tab {
+  appearance: none;
+  border: none;
+  border-right: 1px solid var(--ink);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 6px 12px;
+  cursor: pointer;
+  letter-spacing: 0.02em;
+}
+
+.world-tab:last-child {
+  border-right: none;
+}
+
+.world-tab:hover {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.world-tab.active {
+  background: var(--ink);
+  color: var(--bg);
+  font-weight: 600;
+}
+
 /* Sticky Chapter Navigation Bar */
 .chapter-nav {
   position: sticky;

@@ -12,6 +12,15 @@ import {
   StepPayload,
   WeightDiffReport,
 } from "../types";
+import {
+  BrowserKartEnv,
+  KART_ACTION_NAMES,
+  KartState,
+  MK64_PHYSICS,
+  MK8D_PHYSICS,
+  autoKartSemanticMasksFromFrame,
+  estimateKartCentroid,
+} from "./kart";
 import { synthesizeStepNarration } from "./narrator";
 import {
   ACTION_NAMES,
@@ -25,9 +34,10 @@ import {
   autoSemanticMasksFromFrame,
   estimatePlayerCentroid,
 } from "./platformer";
+import { WORLD_SPECS, WorldId } from "./worlds";
 
 interface ProbeBundleEntry extends ProbeItem {
-  cur_state: PlatformerState;
+  cur_state: PlatformerState | KartState;
   ctx_tokens: number[][][]; // (3, 8, 8)
   ctx_actions: number[]; // (3,)
   masks_t: SemanticMasks;
@@ -95,6 +105,7 @@ function make4D(l: number, h: number): number[][][][] {
 }
 
 export class BrowserWorldEngine {
+  readonly worldId: WorldId;
   private sessWm!: ort.InferenceSession;
   private sessEnc!: ort.InferenceSession;
   private sessDec!: ort.InferenceSession;
@@ -105,7 +116,8 @@ export class BrowserWorldEngine {
   private mode: "anchored" | "imagination" = "anchored";
   private alpha = 1.0;
   private activeProbeId: string | null = null;
-  private env = new BrowserPlatformerEnv(STANDARD_PHYSICS);
+  private platformerEnv = new BrowserPlatformerEnv(STANDARD_PHYSICS);
+  private kartEnv = new BrowserKartEnv(MK64_PHYSICS);
   private ctxTokens: number[][][] = [];
   private ctxActions: number[] = [0, 0, 0];
   private curMasks: SemanticMasks | null = null;
@@ -113,18 +125,26 @@ export class BrowserWorldEngine {
   private history: HistoryEntry[] = [];
   private stepCounter = 0;
 
+  constructor(worldId: WorldId = "platformer") {
+    this.worldId = worldId;
+  }
+
   async init(onProgress?: (msg: string) => void): Promise<void> {
+    const spec = WORLD_SPECS[this.worldId];
     ort.env.wasm.wasmPaths = "/ort/";
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.simd = true;
 
-    onProgress?.("Loading metadata & probes...");
-    const [diffRes, probesRes] = await Promise.all([
-      fetch("/data/weight_diff.json").then((r) => r.json()),
-      fetch("/data/probes.json").then((r) => r.json()),
+    onProgress?.(`Loading ${spec.shortTitle} metadata...`);
+    const [diffResp, probesResp] = await Promise.all([
+      fetch(`${spec.dataPrefix}/weight_diff.json`),
+      fetch(`${spec.dataPrefix}/probes.json`),
     ]);
-    this.weightDiff = diffRes as WeightDiffReport;
-    this.probes = probesRes as ProbeBundleEntry[];
+    if (!diffResp.ok || !probesResp.ok) {
+      throw new Error(`Assets for '${this.worldId}' are not published yet.`);
+    }
+    this.weightDiff = (await diffResp.json()) as WeightDiffReport;
+    this.probes = (await probesResp.json()) as ProbeBundleEntry[];
 
     const opts: ort.InferenceSession.SessionOptions = {
       executionProviders: ["wasm"],
@@ -133,25 +153,26 @@ export class BrowserWorldEngine {
 
     onProgress?.("Loading VQ-VAE ONNX (1.6 MB)...");
     const [enc, dec] = await Promise.all([
-      ort.InferenceSession.create("/models/vqvae_encode.onnx", opts),
-      ort.InferenceSession.create("/models/vqvae_decode.onnx", opts),
+      ort.InferenceSession.create(`${spec.modelPrefix}/vqvae_encode.onnx`, opts),
+      ort.InferenceSession.create(`${spec.modelPrefix}/vqvae_decode.onnx`, opts),
     ]);
     this.sessEnc = enc;
     this.sessDec = dec;
 
     onProgress?.("Loading World Model + LoRA ONNX (11.8 MB)...");
-    this.sessWm = await ort.InferenceSession.create("/models/world_model_traced.onnx", opts);
+    this.sessWm = await ort.InferenceSession.create(`${spec.modelPrefix}/world_model_traced.onnx`, opts);
   }
 
   getHealth(): HealthResponse {
+    const spec = WORLD_SPECS[this.worldId];
     return {
       status: "ok",
       device: "wasm-browser",
       checkpoints_ready: true,
-      active_adapter: "low_gravity",
+      active_adapter: spec.adapterName,
       model_config: {
         vocab_size: 256,
-        num_actions: 4,
+        num_actions: this.worldId === "kart" ? 5 : 4,
         history_len: HISTORY_LEN,
         grid_size: GRID_SIZE,
         n_layers: N_LAYERS,
@@ -164,13 +185,14 @@ export class BrowserWorldEngine {
   }
 
   getAdapters(): AdapterInfo[] {
+    const spec = WORLD_SPECS[this.worldId];
     return [
       {
-        name: "low_gravity",
-        title: "Low Gravity (g: 2 -> 1)",
+        name: spec.adapterName,
+        title: spec.adapterTitle,
         description: "Rank-8 LoRA adapter running live in your browser via ONNX Runtime Web.",
         rank: 8,
-        path: "/models/world_model_traced.onnx",
+        path: `${spec.modelPrefix}/world_model_traced.onnx`,
       },
     ];
   }
@@ -257,10 +279,15 @@ export class BrowserWorldEngine {
     const baseRgb = decodedPair.subarray(0, frameBytes);
     const postRgb = decodedPair.subarray(frameBytes, frameBytes * 2);
 
-    const [bx, by] = estimatePlayerCentroid(baseRgb);
-    const [px, py] = estimatePlayerCentroid(postRgb);
+    const [bx, by] =
+      this.worldId === "kart" ? estimateKartCentroid(baseRgb) : estimatePlayerCentroid(baseRgb);
+    const [px, py] =
+      this.worldId === "kart" ? estimateKartCentroid(postRgb) : estimatePlayerCentroid(postRgb);
     const dxShift = round(px - bx, 2);
-    const dyShift = round(py - by, 2);
+    const dyShift =
+      this.worldId === "kart"
+        ? round(-Math.hypot(px - bx, py - by), 2)
+        : round(py - by, 2);
 
     // Changed mask & post tokens 2D grid
     const changedMask: number[][] = [];
@@ -294,8 +321,10 @@ export class BrowserWorldEngine {
         ctxPair[64 + i] = BigInt(histTokens[HISTORY_LEN - 1][r][c]);
       }
       const ctxRgb = await this.decodeTokensBatch(ctxPair, 2);
-      effMasksTm1 = effMasksTm1 ?? autoSemanticMasksFromFrame(ctxRgb.subarray(0, frameBytes));
-      effMasksT = effMasksT ?? autoSemanticMasksFromFrame(ctxRgb.subarray(frameBytes, frameBytes * 2));
+      const maskFn =
+        this.worldId === "kart" ? autoKartSemanticMasksFromFrame : autoSemanticMasksFromFrame;
+      effMasksTm1 = effMasksTm1 ?? maskFn(ctxRgb.subarray(0, frameBytes));
+      effMasksT = effMasksT ?? maskFn(ctxRgb.subarray(frameBytes, frameBytes * 2));
     }
 
     // Logit Lens changed counts & commit layer
@@ -415,7 +444,9 @@ export class BrowserWorldEngine {
     const residualDeltas = Array.from(resDeltasRaw).map((v) => round(v, 4));
     const klCurve = Array.from(klCurveRaw).map((v) => round(v, 5));
     const klMaxCurve = Array.from(klMaxRaw).map((v) => round(v, 4));
-    const actionName = ACTION_NAMES[action] ?? "NOOP";
+    const actNames = this.worldId === "kart" ? KART_ACTION_NAMES : ACTION_NAMES;
+    const actionName = actNames[action] ?? actNames[0];
+    const spec = WORLD_SPECS[this.worldId];
 
     const narration = synthesizeStepNarration(
       {
@@ -430,7 +461,8 @@ export class BrowserWorldEngine {
         head_shift_scores: headShiftScores,
         region_shifts: regionShifts,
       },
-      actionName
+      actionName,
+      spec.regionLabels
     );
 
     const payload: StepPayload = {
@@ -438,7 +470,7 @@ export class BrowserWorldEngine {
       step_index: stepIndex,
       history_length: this.history.length + 1,
       mode: this.mode,
-      adapter: "low_gravity",
+      adapter: spec.adapterName,
       checkpoints_ready: true,
       probe_id: this.activeProbeId,
       action,
@@ -500,8 +532,13 @@ export class BrowserWorldEngine {
     const probe = this.probes.find((p) => p.id === probeId) ?? this.probes[0];
     this.ctxTokens = probe.ctx_tokens.map((f) => f.map((r) => [...r]));
     this.ctxActions = [...probe.ctx_actions];
-    this.env.setPhysics(STANDARD_PHYSICS);
-    this.env.reset(probe.cur_state);
+    if (this.worldId === "kart") {
+      this.kartEnv.setPhysics(MK64_PHYSICS);
+      this.kartEnv.reset(probe.cur_state as KartState);
+    } else {
+      this.platformerEnv.setPhysics(STANDARD_PHYSICS);
+      this.platformerEnv.reset(probe.cur_state as PlatformerState);
+    }
     this.curMasks = probe.masks_t;
     this.prevMasks = probe.masks_tm1;
     this.history = [];
@@ -539,10 +576,17 @@ export class BrowserWorldEngine {
     // Advance context by 1 step so subsequent actions continue smoothly
     let nextTok: number[][];
     if (this.mode === "anchored") {
-      const nextFrame = this.env.step(probeAction);
-      nextTok = await this.encodeFrame(nextFrame);
-      this.prevMasks = this.curMasks;
-      this.curMasks = this.env.getSemanticMasks();
+      if (this.worldId === "kart") {
+        const nextFrame = this.kartEnv.step(probeAction);
+        nextTok = await this.encodeFrame(nextFrame);
+        this.prevMasks = this.curMasks;
+        this.curMasks = this.kartEnv.getSemanticMasks();
+      } else {
+        const nextFrame = this.platformerEnv.step(probeAction);
+        nextTok = await this.encodeFrame(nextFrame);
+        this.prevMasks = this.curMasks;
+        this.curMasks = this.platformerEnv.getSemanticMasks();
+      }
     } else {
       nextTok = res.postTokensGrid;
       this.prevMasks = null;
@@ -559,8 +603,16 @@ export class BrowserWorldEngine {
     this.history = [];
     this.stepCounter = 0;
     this.activeProbeId = null;
-    this.env.setPhysics(STANDARD_PHYSICS);
-    const f0 = this.env.reset();
+    let f0: Uint8Array;
+    if (this.worldId === "kart") {
+      this.kartEnv.setPhysics(MK64_PHYSICS);
+      f0 = this.kartEnv.reset();
+      this.curMasks = this.kartEnv.getSemanticMasks();
+    } else {
+      this.platformerEnv.setPhysics(STANDARD_PHYSICS);
+      f0 = this.platformerEnv.reset();
+      this.curMasks = this.platformerEnv.getSemanticMasks();
+    }
     const tok0 = await this.encodeFrame(f0);
     this.ctxTokens = [
       tok0.map((r) => [...r]),
@@ -568,7 +620,6 @@ export class BrowserWorldEngine {
       tok0.map((r) => [...r]),
     ];
     this.ctxActions = [0, 0, 0];
-    this.curMasks = this.env.getSemanticMasks();
     this.prevMasks = this.curMasks;
     return this.step(0);
   }
@@ -608,11 +659,19 @@ export class BrowserWorldEngine {
 
     let nextTok: number[][];
     if (this.mode === "anchored") {
-      this.env.setPhysics(this.alpha >= 0.5 ? LOW_GRAVITY_PHYSICS : STANDARD_PHYSICS);
-      const nextFrame = this.env.step(action);
-      nextTok = await this.encodeFrame(nextFrame);
-      this.prevMasks = this.curMasks;
-      this.curMasks = this.env.getSemanticMasks();
+      if (this.worldId === "kart") {
+        this.kartEnv.setPhysics(this.alpha >= 0.5 ? MK8D_PHYSICS : MK64_PHYSICS);
+        const nextFrame = this.kartEnv.step(action);
+        nextTok = await this.encodeFrame(nextFrame);
+        this.prevMasks = this.curMasks;
+        this.curMasks = this.kartEnv.getSemanticMasks();
+      } else {
+        this.platformerEnv.setPhysics(this.alpha >= 0.5 ? LOW_GRAVITY_PHYSICS : STANDARD_PHYSICS);
+        const nextFrame = this.platformerEnv.step(action);
+        nextTok = await this.encodeFrame(nextFrame);
+        this.prevMasks = this.curMasks;
+        this.curMasks = this.platformerEnv.getSemanticMasks();
+      }
     } else {
       nextTok = res.postTokensGrid;
       this.prevMasks = null;

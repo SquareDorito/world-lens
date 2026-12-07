@@ -8,9 +8,11 @@ import {
   StepPayload,
   ViewMode,
 } from "../types";
+import { WorldSpec } from "../engine/worlds";
 import { InfoTip } from "./InfoTip";
 
 interface WorldViewportProps {
+  worldSpec: WorldSpec;
   step: StepPayload | null;
   inspect: InspectPayload | null;
   probes: ProbeItem[];
@@ -87,6 +89,7 @@ function PixelDiffCanvas({ baseSrc, postSrc }: { baseSrc: string; postSrc: strin
 }
 
 export const WorldViewport: React.FC<WorldViewportProps> = ({
+  worldSpec,
   step,
   inspect,
   probes,
@@ -214,7 +217,7 @@ export const WorldViewport: React.FC<WorldViewportProps> = ({
           ))}
         </select>
         <button className="btn" onClick={onRunJumpArc}>
-          Jump Arc
+          {worldSpec.arcButtonLabel}
         </button>
         <InfoTip
           align="right"
@@ -261,11 +264,13 @@ export const WorldViewport: React.FC<WorldViewportProps> = ({
             <div className="canvas-frame-wrap split-wrap">
               <div className="split-cell">
                 <img src={step.base_frame} alt="Base prediction" className="pixel-img" />
-                <span className="split-label">BASE (α=0.0)</span>
+                <span className="split-label">{worldSpec.baseLabel}</span>
               </div>
               <div className="split-cell">
                 <img src={step.post_frame} alt="Post-trained prediction" className="pixel-img" />
-                <span className="split-label">LORA (α={step.alpha.toFixed(2)})</span>
+                <span className="split-label">
+                  {worldSpec.postLabel} (α={step.alpha.toFixed(2)})
+                </span>
               </div>
             </div>
           ) : (
@@ -381,12 +386,7 @@ export const WorldViewport: React.FC<WorldViewportProps> = ({
               className="editorial-range"
             />
             <div className="alpha-snaps">
-              {[
-                { v: 0.0, label: "0.0 Base" },
-                { v: 0.5, label: "0.5 Blend" },
-                { v: 1.0, label: "1.0 LoRA" },
-                { v: 1.5, label: "1.5 Extrap" },
-              ].map((s) => (
+              {worldSpec.alphaSnaps.map((s) => (
                 <button
                   key={s.v}
                   className={`btn ${Math.abs(alpha - s.v) < 0.01 ? "active" : ""}`}
@@ -400,18 +400,15 @@ export const WorldViewport: React.FC<WorldViewportProps> = ({
 
           {/* Action Pad */}
           <div className="action-pad">
-            <button className="btn" onClick={() => onStepAction(1)}>
-              LEFT [A]
-            </button>
-            <button className="btn" onClick={() => onStepAction(0)}>
-              NOOP [S]
-            </button>
-            <button className="btn" onClick={() => onStepAction(2)}>
-              RIGHT [D]
-            </button>
-            <button className="btn btn-primary" onClick={() => onStepAction(3)}>
-              JUMP [SPC]
-            </button>
+            {worldSpec.actions.map((a) => (
+              <button
+                key={a.action}
+                className={`btn ${a.primary ? "btn-primary" : ""}`}
+                onClick={() => onStepAction(a.action)}
+              >
+                {a.label}
+              </button>
+            ))}
             <button className="btn" onClick={onReset}>
               RESET [R]
             </button>
@@ -451,11 +448,14 @@ export const WorldViewport: React.FC<WorldViewportProps> = ({
             </div>
             <div className="kpi-cell">
               <div className="kpi-label mono">
-                Vertical Δy{" "}
-                <InfoTip body="Difference in estimated player vertical centroid (Post − Base) in pixels. Negative Δy means the Low-Gravity model predicts the player higher in the air." />
+                {worldSpec.kpiShiftLabel} <InfoTip body={worldSpec.kpiShiftTip} />
               </div>
               <div className={`kpi-value mono ${dyClass}`}>
-                {step ? `${step.dy_shift_px >= 0 ? "+" : ""}${step.dy_shift_px.toFixed(2)} px` : "--"}
+                {step
+                  ? worldSpec.id === "kart"
+                    ? `${Math.abs(step.dy_shift_px).toFixed(2)} px`
+                    : `${step.dy_shift_px >= 0 ? "+" : ""}${step.dy_shift_px.toFixed(2)} px`
+                  : "--"}
               </div>
             </div>
             <div className="kpi-cell">

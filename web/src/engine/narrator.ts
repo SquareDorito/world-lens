@@ -28,7 +28,8 @@ export interface StepNarrationInput {
 
 export function synthesizeStepNarration(
   trace: StepNarrationInput,
-  actionName: string
+  actionName: string,
+  regionLabels: Record<string, string> = REGION_LABELS
 ): NarrationItem[] {
   const {
     alpha,
@@ -132,8 +133,8 @@ export function synthesizeStepNarration(
     }
 
     const parts: string[] = [];
-    if (posVal > 0.2) parts.push(`+${posVal.toFixed(1)}% onto ${REGION_LABELS[posReg] ?? posReg}`);
-    if (negVal < -0.2) parts.push(`${negVal.toFixed(1)}% from ${REGION_LABELS[negReg] ?? negReg}`);
+    if (posVal > 0.2) parts.push(`+${posVal.toFixed(1)}% onto ${regionLabels[posReg] ?? posReg}`);
+    if (negVal < -0.2) parts.push(`${negVal.toFixed(1)}% from ${regionLabels[negReg] ?? negReg}`);
     const regionPhrase =
       parts.length > 0
         ? `shifted attention ${parts.join(" and ")}`

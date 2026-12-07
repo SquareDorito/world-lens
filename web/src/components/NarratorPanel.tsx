@@ -41,7 +41,8 @@ function SvdSparkline({ values }: { values: number[] }) {
 export const RegionShiftBox: React.FC<{
   step: StepPayload | null;
   focusedHead: FocusedHead | null;
-}> = ({ step, focusedHead }) => {
+  regionLabels?: Record<string, string>;
+}> = ({ step, focusedHead, regionLabels = REGION_DISPLAY }) => {
   const activeRegions =
     step && focusedHead
       ? step.region_shifts[focusedHead.layer]?.[focusedHead.head] ?? null
@@ -62,7 +63,7 @@ export const RegionShiftBox: React.FC<{
           Post − Base (pp)
         </span>
       </div>
-      {Object.entries(REGION_DISPLAY).map(([key, label]) => {
+      {Object.entries(regionLabels).map(([key, label]) => {
         const val = activeRegions[key] ?? 0;
         const pct = Math.min(50, (Math.abs(val) / maxRegionShift) * 50);
         return (

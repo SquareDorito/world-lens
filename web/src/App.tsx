@@ -5,6 +5,7 @@ import { RegionShiftBox, WeightDiffVisuals } from "./components/NarratorPanel";
 import { TransformerXRay } from "./components/TransformerXRay";
 import { WorldViewport } from "./components/WorldViewport";
 import { BrowserWorldEngine } from "./engine/browserSession";
+import { WORLD_SPECS, WorldId } from "./engine/worlds";
 import {
   AdapterInfo,
   AttnMode,
@@ -20,10 +21,17 @@ import {
 
 type EngineKind = "detecting" | "server" | "browser";
 
+function getInitialWorld(): WorldId {
+  const w = new URLSearchParams(window.location.search).get("world");
+  return w === "kart" ? "kart" : "platformer";
+}
+
 export default function App() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [worldId, setWorldId] = useState<WorldId>(getInitialWorld);
   const [engineKind, setEngineKind] = useState<EngineKind>("detecting");
   const [loadingMsg, setLoadingMsg] = useState<string>("Initializing...");
+  const [worldError, setWorldError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [probes, setProbes] = useState<ProbeItem[]>([]);
@@ -43,12 +51,19 @@ export default function App() {
   const [hoveredPatch, setHoveredPatch] = useState<[number, number] | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const browserEngineRef = useRef<BrowserWorldEngine | null>(null);
+  const engineCacheRef = useRef<Partial<Record<WorldId, BrowserWorldEngine>>>({});
+  const activeBrowserEngineRef = useRef<BrowserWorldEngine | null>(null);
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const alphaTimerRef = useRef<number | null>(null);
   const engineKindRef = useRef<EngineKind>("detecting");
+  const worldIdRef = useRef<WorldId>(worldId);
 
+  const worldSpec = WORLD_SPECS[worldId];
   const focusedHead = hoveredHead ?? lockedHead;
+
+  useEffect(() => {
+    worldIdRef.current = worldId;
+  }, [worldId]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -57,7 +72,7 @@ export default function App() {
   // Serialize async ONNX WASM inference calls so sess.run() never overlaps
   const enqueueBrowser = useCallback(<T,>(fn: (eng: BrowserWorldEngine) => Promise<T>) => {
     const next = queueRef.current.then(async () => {
-      const eng = browserEngineRef.current;
+      const eng = activeBrowserEngineRef.current;
       if (!eng) return undefined;
       return fn(eng);
     });
@@ -81,26 +96,30 @@ export default function App() {
     const dRes = await fetch(`/api/model-diff/${active}`).then((r) => r.json());
     setWeightDiff(dRes);
     if (dRes.top_heads?.length) {
-      setLockedHead((prev) =>
-        prev ?? { layer: dRes.top_heads[0].layer, head: dRes.top_heads[0].head }
-      );
+      setLockedHead({ layer: dRes.top_heads[0].layer, head: dRes.top_heads[0].head });
     }
   }, []);
 
-  // Auto-detect engine: use Browser ONNX in production / static hosting or ?engine=browser,
-  // and fall back automatically to Browser ONNX if local FastAPI is not running.
+  // Boot or switch world engine whenever worldId changes
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
     let wsTimer: number | null = null;
+    const spec = WORLD_SPECS[worldId];
+
+    setWorldError(null);
+    setWsConnected(false);
+    setHoveredPatch(null);
+    setLockedHead(null);
 
     const boot = async () => {
       const params = new URLSearchParams(window.location.search);
       const forceBrowser = params.get("engine") === "browser";
       const forceServer = params.get("engine") === "server";
-      let useServer = false;
 
-      if (!forceBrowser && (forceServer || !import.meta.env.PROD)) {
+      // FastAPI dev server currently hosts the Platformer world; Mario Kart runs directly via Browser ONNX!
+      let useServer = false;
+      if (worldId === "platformer" && !forceBrowser && (forceServer || !import.meta.env.PROD)) {
         try {
           const r = await fetch("/api/health", { signal: AbortSignal.timeout(1200) });
           const ct = r.headers.get("content-type") || "";
@@ -118,6 +137,7 @@ export default function App() {
       if (useServer) {
         engineKindRef.current = "server";
         setEngineKind("server");
+        activeBrowserEngineRef.current = null;
         await loadServerMetadata();
         if (cancelled) return;
 
@@ -153,12 +173,16 @@ export default function App() {
         engineKindRef.current = "browser";
         setEngineKind("browser");
         try {
-          const eng = new BrowserWorldEngine();
-          await eng.init((msg) => {
-            if (!cancelled) setLoadingMsg(msg);
-          });
-          if (cancelled) return;
-          browserEngineRef.current = eng;
+          let eng = engineCacheRef.current[worldId];
+          if (!eng) {
+            eng = new BrowserWorldEngine(worldId);
+            await eng.init((msg) => {
+              if (!cancelled) setLoadingMsg(msg);
+            });
+            if (cancelled) return;
+            engineCacheRef.current[worldId] = eng;
+          }
+          activeBrowserEngineRef.current = eng;
           setHealth(eng.getHealth());
           setAdapters(eng.getAdapters());
           setProbes(eng.probes);
@@ -169,8 +193,8 @@ export default function App() {
               head: eng.weightDiff.top_heads[0].head,
             });
           }
-          setLoadingMsg("Running initial jump probe...");
-          const initial = await eng.loadProbe("jump_center");
+          setLoadingMsg(`Loading ${spec.defaultProbe} probe...`);
+          const initial = await eng.loadProbe(spec.defaultProbe);
           if (cancelled) return;
           setStep(initial.step);
           setInspect(initial.inspect);
@@ -178,8 +202,19 @@ export default function App() {
           setWsConnected(true);
           setLoadingMsg("");
         } catch (err) {
-          console.error("Failed to boot Browser ONNX engine:", err);
-          if (!cancelled) setLoadingMsg(`ONNX init error: ${String(err)}`);
+          console.error(`Failed to boot ${worldId} ONNX engine:`, err);
+          if (!cancelled) {
+            setWorldError(
+              worldId === "kart"
+                ? "Mario Kart (N64 → Switch) ONNX weights are not published yet. Run notebooks/train_kart_colab.ipynb on free Colab T4, unpack world_lens_kart_bundle.zip, and redeploy."
+                : `ONNX init error: ${String(err)}`
+            );
+            setStep(null);
+            setInspect(null);
+            setWeightDiff(null);
+            setProbes([]);
+            setLoadingMsg("");
+          }
         }
       }
     };
@@ -198,9 +233,18 @@ export default function App() {
         if (wsRef.current === ws) wsRef.current = null;
       }
     };
-  }, [loadServerMetadata]);
+  }, [worldId, loadServerMetadata]);
 
-  // Unified command dispatcher (routes transparently to FastAPI WS or Browser ONNX)
+  const switchWorld = (next: WorldId) => {
+    if (next === worldId) return;
+    const url = new URL(window.location.href);
+    if (next === "platformer") url.searchParams.delete("world");
+    else url.searchParams.set("world", next);
+    window.history.replaceState({}, "", url.toString());
+    setWorldId(next);
+  };
+
+  // Unified command dispatcher
   const dispatchCmd = useCallback(
     (msg: Record<string, unknown>) => {
       if (engineKindRef.current === "server") {
@@ -270,11 +314,34 @@ export default function App() {
     [enqueueBrowser]
   );
 
-  // Keyboard play controls
+  // Keyboard play controls (adapts automatically for Platformer vs Mario Kart!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+
+      if (worldIdRef.current === "kart") {
+        if (e.code === "ArrowUp" || e.code === "KeyW") {
+          e.preventDefault();
+          dispatchCmd({ type: "step", action: 0, with_lens: true });
+        } else if (e.code === "ArrowLeft" || e.code === "KeyA") {
+          e.preventDefault();
+          dispatchCmd({ type: "step", action: 1, with_lens: true });
+        } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+          e.preventDefault();
+          dispatchCmd({ type: "step", action: 2, with_lens: true });
+        } else if (e.code === "KeyQ" || e.code === "Space") {
+          e.preventDefault();
+          dispatchCmd({ type: "step", action: 3, with_lens: true });
+        } else if (e.code === "KeyE") {
+          e.preventDefault();
+          dispatchCmd({ type: "step", action: 4, with_lens: true });
+        } else if (e.code === "KeyR") {
+          e.preventDefault();
+          dispatchCmd({ type: "reset" });
+        }
+        return;
+      }
 
       if (e.code === "ArrowLeft" || e.code === "KeyA") {
         e.preventDefault();
@@ -314,16 +381,17 @@ export default function App() {
     if (engineKind !== "server") return;
     await fetch("/api/reload", { method: "POST" });
     await loadServerMetadata();
-    dispatchCmd({ type: "load_probe", probe_id: step?.probe_id || "jump_center" });
+    dispatchCmd({ type: "load_probe", probe_id: step?.probe_id || worldSpec.defaultProbe });
   };
 
-  const handleRunJumpArc = () => {
-    dispatchCmd({ type: "load_probe", probe_id: "jump_center" });
-    let count = 0;
+  const handleRunArc = () => {
+    dispatchCmd({ type: "load_probe", probe_id: worldSpec.defaultProbe });
+    let idx = 0;
+    const seq = worldSpec.arcActions;
     const id = window.setInterval(() => {
-      count += 1;
-      dispatchCmd({ type: "step", action: 0, with_lens: true });
-      if (count >= 5) window.clearInterval(id);
+      dispatchCmd({ type: "step", action: seq[idx] ?? 0, with_lens: true });
+      idx += 1;
+      if (idx >= seq.length) window.clearInterval(id);
     }, 280);
   };
 
@@ -337,7 +405,9 @@ export default function App() {
   const lensItems = step?.narration.filter((n) => n.kind === "logit_lens") ?? [];
   const attnItems = step?.narration.filter((n) => n.kind === "attention") ?? [];
 
-  const statusText = !wsConnected
+  const statusText = worldError
+    ? "Awaiting Weights"
+    : !wsConnected
     ? loadingMsg || "Connecting..."
     : engineKind === "browser"
     ? "Live · ONNX WASM"
@@ -354,12 +424,25 @@ export default function App() {
           <p className="masthead-sub">
             An Interactive Guide to World-Model Post-Training &amp; Mechanistic Interpretability
           </p>
+          <div className="world-tabs" role="tablist" aria-label="Select World Model">
+            {(["platformer", "kart"] as WorldId[]).map((wid) => (
+              <button
+                key={wid}
+                role="tab"
+                aria-selected={worldId === wid}
+                className={`world-tab ${worldId === wid ? "active" : ""}`}
+                onClick={() => switchWorld(wid)}
+              >
+                {WORLD_SPECS[wid].tabLabel}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="masthead-meta">
           <select
             className="select-input"
-            value={step?.adapter ?? health?.active_adapter ?? "low_gravity"}
+            value={step?.adapter ?? health?.active_adapter ?? worldSpec.adapterName}
             onChange={(e) => {
               dispatchCmd({ type: "select_adapter", adapter: e.target.value });
               if (engineKind === "server") loadServerMetadata(e.target.value);
@@ -373,7 +456,7 @@ export default function App() {
           </select>
 
           <span className="status-pill mono">
-            <span className={`status-dot ${!wsConnected ? "warn" : ready ? "" : "warn"}`} />
+            <span className={`status-dot ${worldError ? "err" : !wsConnected ? "warn" : ready ? "" : "warn"}`} />
             {statusText}
           </span>
 
@@ -414,7 +497,18 @@ export default function App() {
         </div>
       </nav>
 
-      {engineKind === "server" && !ready && (
+      {worldError && (
+        <div className="notice-banner">
+          <span>
+            <strong>{worldSpec.shortTitle}:</strong> {worldError}
+          </span>
+          <button className="btn" onClick={() => switchWorld("platformer")}>
+            Back to Platformer
+          </button>
+        </div>
+      )}
+
+      {engineKind === "server" && !ready && !worldError && (
         <div className="notice-banner">
           <span>
             <strong>Awaiting trained checkpoints.</strong> Unpack{" "}
@@ -430,31 +524,10 @@ export default function App() {
       {/* ==================== CHAPTER 01: ROLLOUT & RULE SHIFT ==================== */}
       <section id="sec-rollout" className="chapter-grid">
         <aside className="chapter-prose">
-          <div className="chapter-num mono">Chapter 01 · Dynamics &amp; Post-Training</div>
-          <h2 className="chapter-title serif">How a LoRA Adapter Rewrites Gravity</h2>
-          <p className="prose-p">
-            A discrete world model predicts the next game frame purely from compressed visual
-            tokens. Each <code className="inline-code">64×64</code> RGB frame is tiled into an{" "}
-            <InfoTip
-              term="8×8 VQ-VAE patch grid"
-              body="Our strictly-patchwise EMA VQ-VAE maps each non-overlapping 8×8 pixel square to one of 256 codebook IDs, guaranteeing 1:1 alignment between Transformer tokens and screen regions."
-            />
-            . Given three history frames (<code className="inline-code">t−2, t−1, t</code>) and
-            your action, a 6-layer Transformer predicts all 64 next-frame patches in a single pass.
-          </p>
-          <p className="prose-p">
-            We freeze the Base world model trained on <strong>Standard Gravity</strong> (
-            <code className="inline-code">g = 2</code>) and attach a rank-8{" "}
-            <InfoTip
-              term="LoRA adapter"
-              body="Low-Rank Adaptation adds a trainable low-rank update ΔW = (s/r)·B·A to Q/K/V/O and MLP layers while freezing 100% of the base weights W₀."
-            />{" "}
-            trained on <strong>Low Gravity</strong> (<code className="inline-code">g = 1</code>)
-            using identical visuals. Drag the <strong>α slider</strong> to interpolate continuously
-            between Base (<code className="inline-code">0.0</code>), Low Gravity (
-            <code className="inline-code">1.0</code>), and extrapolated ultra-low gravity (
-            <code className="inline-code">1.5</code>).
-          </p>
+          <div className="chapter-num mono">{worldSpec.chapters.c1Kicker}</div>
+          <h2 className="chapter-title serif">{worldSpec.chapters.c1Title}</h2>
+          <p className="prose-p">{worldSpec.chapters.c1IntroA}</p>
+          <p className="prose-p">{worldSpec.chapters.c1IntroB}</p>
 
           {verdictItems.map((item, idx) => (
             <article key={idx} className="narr-card verdict">
@@ -476,29 +549,29 @@ export default function App() {
                 onClick={() => {
                   dispatchCmd({ type: "set_mode", mode: "imagination" });
                   handleAlphaChange(1.0);
-                  handleRunJumpArc();
+                  handleRunArc();
                 }}
               >
-                1. Play 6-Step Imagination Jump Arc
+                {worldSpec.chapters.exp1}
               </button>
               <button
                 className="btn"
                 onClick={() => {
                   dispatchCmd({ type: "set_mode", mode: "anchored" });
-                  dispatchCmd({ type: "load_probe", probe_id: "floor_walk_right" });
+                  dispatchCmd({ type: "load_probe", probe_id: worldSpec.controlProbe });
                 }}
               >
-                2. Test Floor Invariance Control
+                {worldSpec.chapters.exp2}
               </button>
               <button
                 className="btn"
                 onClick={() => {
                   dispatchCmd({ type: "set_mode", mode: "imagination" });
                   handleAlphaChange(1.5);
-                  handleRunJumpArc();
+                  handleRunArc();
                 }}
               >
-                3. Extrapolate Beyond Training (α = 1.5)
+                {worldSpec.chapters.exp3}
               </button>
             </div>
           </div>
@@ -506,6 +579,7 @@ export default function App() {
 
         <div className="chapter-interactive">
           <WorldViewport
+            worldSpec={worldSpec}
             step={step}
             inspect={inspect}
             probes={probes}
@@ -527,7 +601,7 @@ export default function App() {
             onClickPatch={(patch) =>
               dispatchCmd({ type: "inspect", step_index: step?.step_index, query_patch: patch })
             }
-            onRunJumpArc={handleRunJumpArc}
+            onRunJumpArc={handleRunArc}
           />
         </div>
       </section>
@@ -536,22 +610,13 @@ export default function App() {
       <section id="sec-xray" className="chapter-grid">
         <aside className="chapter-prose">
           <div className="chapter-num mono">Chapter 02 · Internal Circuits</div>
-          <h2 className="chapter-title serif">Tracing Velocity &amp; Attention Heads</h2>
-          <p className="prose-p">
-            A single frame never reveals whether the player is rising or falling. To simulate
-            gravity, attention heads must compare the player&apos;s location in{" "}
-            <InfoTip
-              term="Frame t and Frame t−1"
-              body="Because our platformer uses exact integer pixel physics, the displacement y(t) − y(t−1) exactly encodes vertical velocity v_y with zero hidden state."
-            />{" "}
-            and route that velocity difference into the next-frame query tokens.
-          </p>
+          <h2 className="chapter-title serif">{worldSpec.chapters.c2Title}</h2>
+          <p className="prose-p">{worldSpec.chapters.c2Intro}</p>
           <p className="prose-p">
             Hover any cell in the <strong>6×4 Head Matrix</strong> on the right to see where that
             head shifted its spatial attention (<span className="dir-pos">sage = gained</span>,{" "}
             <span className="dir-neg">crimson = lost</span>) across both{" "}
             <code className="inline-code">t</code> and <code className="inline-code">t−1</code>.
-            Click a citation badge below to lock onto the most active heads for the current step:
           </p>
 
           {attnItems.map((item, idx) => (
@@ -578,7 +643,11 @@ export default function App() {
             </article>
           ))}
 
-          <RegionShiftBox step={step} focusedHead={focusedHead} />
+          <RegionShiftBox
+            step={step}
+            focusedHead={focusedHead}
+            regionLabels={worldSpec.regionLabels}
+          />
         </aside>
 
         <div className="chapter-interactive">
@@ -606,16 +675,7 @@ export default function App() {
         <aside className="chapter-prose">
           <div className="chapter-num mono">Chapter 03 · Residual Stream Decoding</div>
           <h2 className="chapter-title serif">Where Does the Trajectory Commit?</h2>
-          <p className="prose-p">
-            Because all 64 next-frame patches are predicted in parallel, we can apply the{" "}
-            <InfoTip
-              term="Logit Lens"
-              body="Logit Lens applies the model's final LayerNorm and unembedding matrix early—at every intermediate layer h_l—then decodes the argmax 8×8 tokens through the frozen VQ-VAE into a full 64×64 preview."
-            />{" "}
-            at every layer simultaneously. Comparing the top row (LoRA) against the bottom row
-            (Base) reveals the exact depth where the model stops copying Base physics and commits to
-            the higher Low-Gravity arc.
-          </p>
+          <p className="prose-p">{worldSpec.chapters.c3Intro}</p>
 
           {lensItems.map((item, idx) => (
             <article key={idx} className="narr-card">
@@ -659,8 +719,8 @@ export default function App() {
           <div className="chapter-num mono">Chapter 04 · Weight-Space Patch Notes</div>
           <h2 className="chapter-title serif">Anatomy of ΔW = (s/r) · B · A</h2>
           <p className="prose-p">
-            Beyond single-step activations, we can inspect the static LoRA weights directly via
-            exact low-rank SVD. Three measurements tell the full story:{" "}
+            Beyond single-step activations, we inspect the static LoRA weights via exact low-rank
+            SVD:{" "}
             <InfoTip
               term="Relative Norm"
               body="‖ΔW‖_F / ‖W₀‖_F shows which layers and projections absorbed the largest change proportional to their base weight scale."
@@ -668,12 +728,12 @@ export default function App() {
             ,{" "}
             <InfoTip
               term="Effective Rank"
-              body="Spectral entropy of ΔW's singular values (between 1 and r=8). Low effective rank indicates a surgical rank-1 rule edit; higher rank indicates a distributed multi-feature update."
+              body="Spectral entropy of ΔW's singular values (1 to r=8). Low effective rank indicates a surgical rank-1 rule edit; higher rank indicates a distributed multi-feature update."
             />
             , and{" "}
             <InfoTip
               term="Subspace Alignment"
-              body="Fraction of ΔW's top singular vectors lying inside W₀'s top-16 singular subspace. Low alignment means LoRA wrote new orthogonal ('intruder') directions rather than merely rescaling base circuits."
+              body="Fraction of ΔW's top singular vectors lying inside W₀'s top-16 singular subspace. Low alignment means LoRA wrote new orthogonal ('intruder') directions."
             />
             .
           </p>
