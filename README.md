@@ -45,7 +45,11 @@ python3.11 -m venv .venv
 # 5. Milestone 4: Generate offline weight diff & patch notes
 .venv/bin/python -m interp.weight_diff
 
-# 6. Run tests
+# 6. Launch the interactive workbench (FastAPI + React/Vite)
+bash scripts/run_dev.sh
+# Open http://localhost:3106
+
+# 7. Run tests
 .venv/bin/pytest
 ```
 

@@ -1,0 +1,16 @@
+{
+  "generator": "tone",
+  "version": "0.2.0",
+  "updatedAt": "2026-12-07T22:14:23.090Z",
+  "config": {
+    "archetype": "editorial",
+    "surface": "cool-alabaster",
+    "colorMode": "light",
+    "typography": "editorial-serif",
+    "palette": "indigo-sage",
+    "geometry": "razor",
+    "elevation": "subtle-lift",
+    "density": "spacious",
+    "chartStyle": "precision-line"
+  }
+}
