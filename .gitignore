@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Data, trained checkpoints & generated artifacts
+data/
+checkpoints/
+artifacts/
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/.vite/
+
+# OS / Editor
+.DS_Store
+*.log
+.env
+.env.local
