@@ -79,26 +79,51 @@ export default function App() {
     }
   }, []);
 
-  // Connect WebSocket
+  // Connect WebSocket (deferred by 0ms so React StrictMode's throwaway mount doesn't open/abort a dead socket)
   useEffect(() => {
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws/play`);
-    wsRef.current = ws;
+    let cancelled = false;
+    let ws: WebSocket | null = null;
 
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = (evt) => {
-      const data = JSON.parse(evt.data);
-      if (data.type === "step") {
-        setStep(data as StepPayload);
-        setAlpha(data.alpha);
-      } else if (data.type === "inspect") {
-        setInspect(data as InspectPayload);
-      }
-    };
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const proto = window.location.protocol === "https:" ? "wss" : "ws";
+      const socket = new WebSocket(`${proto}://${window.location.host}/ws/play`);
+      ws = socket;
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (cancelled) {
+          socket.close();
+          return;
+        }
+        setWsConnected(true);
+      };
+      socket.onclose = () => {
+        if (!cancelled) setWsConnected(false);
+      };
+      socket.onmessage = (evt) => {
+        if (cancelled) return;
+        const data = JSON.parse(evt.data);
+        if (data.type === "step") {
+          setStep(data as StepPayload);
+          setAlpha(data.alpha);
+        } else if (data.type === "inspect") {
+          setInspect(data as InspectPayload);
+        }
+      };
+    }, 0);
 
     return () => {
-      ws.close();
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => ws?.close();
+        }
+        if (wsRef.current === ws) wsRef.current = null;
+      }
     };
   }, []);
 

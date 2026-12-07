@@ -72,14 +72,14 @@ def reload_checkpoints(req: ReloadRequest | None = None) -> Dict[str, Any]:
 @app.websocket("/ws/play")
 async def ws_play(ws: WebSocket) -> None:
     await ws.accept()
-    session = PlaySession(runtime)
-
-    # Immediately send initial step + Logit Lens snapshot on connect
-    initial = session.scrub(session.history[-1].step_index)
-    await ws.send_json(initial)
-    await ws.send_json(session.inspect())
-
     try:
+        session = PlaySession(runtime)
+
+        # Immediately send initial step + Logit Lens snapshot on connect
+        initial = session.scrub(session.history[-1].step_index)
+        await ws.send_json(initial)
+        await ws.send_json(session.inspect())
+
         while True:
             msg = await ws.receive_json()
             msg_type = str(msg.get("type", ""))
@@ -141,5 +141,5 @@ async def ws_play(ws: WebSocket) -> None:
             else:
                 await ws.send_json({"type": "error", "message": f"Unknown message type: {msg_type}"})
 
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         return

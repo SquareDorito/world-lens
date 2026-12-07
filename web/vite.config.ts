@@ -18,6 +18,20 @@ export default defineConfig({
       "/ws": {
         target: apiTarget.replace(/^http/, "ws"),
         ws: true,
+        configure: (proxy) => {
+          proxy.on("error", (err) => {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === "EPIPE" || code === "ECONNRESET") return;
+            console.error("[ws-proxy]", err);
+          });
+          proxy.on("proxyReqWs", (_proxyReq, _req, socket) => {
+            socket.on("error", (err) => {
+              const code = (err as NodeJS.ErrnoException).code;
+              if (code === "EPIPE" || code === "ECONNRESET") return;
+              console.error("[ws-socket]", err);
+            });
+          });
+        },
       },
     },
   },
