@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-ALLOWED_PREFIXES = ("checkpoints/", "artifacts/", "data/")
+ALLOWED_PREFIXES = ("checkpoints/", "artifacts/", "data/", "web/public/models/", "web/public/data/")
 
 
 def unpack_zip(bundle: Path) -> list[str]:
