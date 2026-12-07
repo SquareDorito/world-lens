@@ -4,6 +4,7 @@ import { DepthCurveChart, LogitLensInteractive } from "./components/LogitLensSec
 import { RegionShiftBox, WeightDiffVisuals } from "./components/NarratorPanel";
 import { TransformerXRay } from "./components/TransformerXRay";
 import { WorldViewport } from "./components/WorldViewport";
+import { BrowserWorldEngine } from "./engine/browserSession";
 import {
   AdapterInfo,
   AttnMode,
@@ -17,8 +18,12 @@ import {
   WeightDiffReport,
 } from "./types";
 
+type EngineKind = "detecting" | "server" | "browser";
+
 export default function App() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [engineKind, setEngineKind] = useState<EngineKind>("detecting");
+  const [loadingMsg, setLoadingMsg] = useState<string>("Initializing...");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [probes, setProbes] = useState<ProbeItem[]>([]);
@@ -38,7 +43,10 @@ export default function App() {
   const [hoveredPatch, setHoveredPatch] = useState<[number, number] | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const browserEngineRef = useRef<BrowserWorldEngine | null>(null);
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const alphaTimerRef = useRef<number | null>(null);
+  const engineKindRef = useRef<EngineKind>("detecting");
 
   const focusedHead = hoveredHead ?? lockedHead;
 
@@ -46,78 +54,141 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  const loadMetadata = useCallback(async (adapterName?: string) => {
-    try {
-      const [hRes, aRes, pRes] = await Promise.all([
-        fetch("/api/health").then((r) => r.json()),
-        fetch("/api/adapters").then((r) => r.json()),
-        fetch("/api/probes").then((r) => r.json()),
-      ]);
-      setHealth(hRes);
-      setAdapters(aRes.adapters ?? []);
-      setProbes(pRes.probes ?? []);
+  // Serialize async ONNX WASM inference calls so sess.run() never overlaps
+  const enqueueBrowser = useCallback(<T,>(fn: (eng: BrowserWorldEngine) => Promise<T>) => {
+    const next = queueRef.current.then(async () => {
+      const eng = browserEngineRef.current;
+      if (!eng) return undefined;
+      return fn(eng);
+    });
+    queueRef.current = next.catch((err) => {
+      console.error("[browser-onnx]", err);
+    });
+    return next;
+  }, []);
 
-      const active = adapterName || hRes.active_adapter || "low_gravity";
-      const dRes = await fetch(`/api/model-diff/${active}`).then((r) => r.json());
-      setWeightDiff(dRes);
+  const loadServerMetadata = useCallback(async (adapterName?: string) => {
+    const [hRes, aRes, pRes] = await Promise.all([
+      fetch("/api/health").then((r) => r.json()),
+      fetch("/api/adapters").then((r) => r.json()),
+      fetch("/api/probes").then((r) => r.json()),
+    ]);
+    setHealth(hRes);
+    setAdapters(aRes.adapters ?? []);
+    setProbes(pRes.probes ?? []);
 
-      if (dRes.top_heads?.length) {
-        setLockedHead((prev) =>
-          prev ?? { layer: dRes.top_heads[0].layer, head: dRes.top_heads[0].head }
-        );
-      }
-    } catch (err) {
-      console.error("Failed to fetch metadata:", err);
+    const active = adapterName || hRes.active_adapter || "low_gravity";
+    const dRes = await fetch(`/api/model-diff/${active}`).then((r) => r.json());
+    setWeightDiff(dRes);
+    if (dRes.top_heads?.length) {
+      setLockedHead((prev) =>
+        prev ?? { layer: dRes.top_heads[0].layer, head: dRes.top_heads[0].head }
+      );
     }
   }, []);
 
-  useEffect(() => {
-    loadMetadata();
-  }, [loadMetadata]);
-
-  const sendWs = useCallback((msg: Record<string, unknown>) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(msg));
-    }
-  }, []);
-
-  // Connect WebSocket (deferred 0ms so React StrictMode's throwaway mount doesn't open/abort a socket)
+  // Auto-detect engine: use Browser ONNX in production / static hosting or ?engine=browser,
+  // and fall back automatically to Browser ONNX if local FastAPI is not running.
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let wsTimer: number | null = null;
 
-    const timer = window.setTimeout(() => {
+    const boot = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const forceBrowser = params.get("engine") === "browser";
+      const forceServer = params.get("engine") === "server";
+      let useServer = false;
+
+      if (!forceBrowser && (forceServer || !import.meta.env.PROD)) {
+        try {
+          const r = await fetch("/api/health", { signal: AbortSignal.timeout(1200) });
+          const ct = r.headers.get("content-type") || "";
+          if (r.ok && ct.includes("application/json")) {
+            const j = await r.json();
+            if (j?.status === "ok") useServer = true;
+          }
+        } catch {
+          useServer = false;
+        }
+      }
+
       if (cancelled) return;
-      const proto = window.location.protocol === "https:" ? "wss" : "ws";
-      const socket = new WebSocket(`${proto}://${window.location.host}/ws/play`);
-      ws = socket;
-      wsRef.current = socket;
 
-      socket.onopen = () => {
-        if (cancelled) {
-          socket.close();
-          return;
-        }
-        setWsConnected(true);
-      };
-      socket.onclose = () => {
-        if (!cancelled) setWsConnected(false);
-      };
-      socket.onmessage = (evt) => {
+      if (useServer) {
+        engineKindRef.current = "server";
+        setEngineKind("server");
+        await loadServerMetadata();
         if (cancelled) return;
-        const data = JSON.parse(evt.data);
-        if (data.type === "step") {
-          setStep(data as StepPayload);
-          setAlpha(data.alpha);
-        } else if (data.type === "inspect") {
-          setInspect(data as InspectPayload);
+
+        wsTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          const proto = window.location.protocol === "https:" ? "wss" : "ws";
+          const socket = new WebSocket(`${proto}://${window.location.host}/ws/play`);
+          ws = socket;
+          wsRef.current = socket;
+
+          socket.onopen = () => {
+            if (cancelled) {
+              socket.close();
+              return;
+            }
+            setWsConnected(true);
+          };
+          socket.onclose = () => {
+            if (!cancelled) setWsConnected(false);
+          };
+          socket.onmessage = (evt) => {
+            if (cancelled) return;
+            const data = JSON.parse(evt.data);
+            if (data.type === "step") {
+              setStep(data as StepPayload);
+              setAlpha(data.alpha);
+            } else if (data.type === "inspect") {
+              setInspect(data as InspectPayload);
+            }
+          };
+        }, 0);
+      } else {
+        engineKindRef.current = "browser";
+        setEngineKind("browser");
+        try {
+          const eng = new BrowserWorldEngine();
+          await eng.init((msg) => {
+            if (!cancelled) setLoadingMsg(msg);
+          });
+          if (cancelled) return;
+          browserEngineRef.current = eng;
+          setHealth(eng.getHealth());
+          setAdapters(eng.getAdapters());
+          setProbes(eng.probes);
+          setWeightDiff(eng.weightDiff);
+          if (eng.weightDiff.top_heads?.length) {
+            setLockedHead({
+              layer: eng.weightDiff.top_heads[0].layer,
+              head: eng.weightDiff.top_heads[0].head,
+            });
+          }
+          setLoadingMsg("Running initial jump probe...");
+          const initial = await eng.loadProbe("jump_center");
+          if (cancelled) return;
+          setStep(initial.step);
+          setInspect(initial.inspect);
+          setAlpha(initial.step.alpha);
+          setWsConnected(true);
+          setLoadingMsg("");
+        } catch (err) {
+          console.error("Failed to boot Browser ONNX engine:", err);
+          if (!cancelled) setLoadingMsg(`ONNX init error: ${String(err)}`);
         }
-      };
-    }, 0);
+      }
+    };
+
+    boot();
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (wsTimer !== null) window.clearTimeout(wsTimer);
       if (ws) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.close();
@@ -127,7 +198,77 @@ export default function App() {
         if (wsRef.current === ws) wsRef.current = null;
       }
     };
-  }, []);
+  }, [loadServerMetadata]);
+
+  // Unified command dispatcher (routes transparently to FastAPI WS or Browser ONNX)
+  const dispatchCmd = useCallback(
+    (msg: Record<string, unknown>) => {
+      if (engineKindRef.current === "server") {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify(msg));
+        }
+        return;
+      }
+
+      if (engineKindRef.current !== "browser") return;
+      const type = String(msg.type || "");
+
+      if (type === "step") {
+        const action = Number(msg.action ?? 0);
+        enqueueBrowser(async (eng) => {
+          const res = await eng.step(action);
+          setStep(res.step);
+          setInspect(res.inspect);
+        });
+      } else if (type === "set_alpha") {
+        const val = Number(msg.alpha ?? 1.0);
+        const stepIdx = msg.step_index !== undefined ? Number(msg.step_index) : undefined;
+        enqueueBrowser(async (eng) => {
+          const res = await eng.setAlpha(val, stepIdx);
+          setStep(res.step);
+          setInspect(res.inspect);
+        });
+      } else if (type === "set_mode") {
+        const mode = msg.mode === "imagination" ? "imagination" : "anchored";
+        enqueueBrowser(async (eng) => {
+          const s = eng.setMode(mode);
+          if (s) setStep(s);
+        });
+      } else if (type === "load_probe") {
+        const pid = String(msg.probe_id);
+        enqueueBrowser(async (eng) => {
+          const res = await eng.loadProbe(pid);
+          setStep(res.step);
+          setInspect(res.inspect);
+        });
+      } else if (type === "reset") {
+        enqueueBrowser(async (eng) => {
+          const res = await eng.reset();
+          setStep(res.step);
+          setInspect(res.inspect);
+        });
+      } else if (type === "scrub") {
+        const idx = Number(msg.step_index ?? 0);
+        enqueueBrowser(async (eng) => {
+          const res = await eng.scrub(idx);
+          if (res) {
+            setStep(res.step);
+            setInspect(res.inspect);
+          }
+        });
+      } else if (type === "inspect") {
+        const idx = msg.step_index !== undefined ? Number(msg.step_index) : undefined;
+        const qp = Array.isArray(msg.query_patch)
+          ? ([Number(msg.query_patch[0]), Number(msg.query_patch[1])] as [number, number])
+          : undefined;
+        enqueueBrowser(async (eng) => {
+          const res = await eng.inspect(idx, qp);
+          setInspect(res);
+        });
+      }
+    },
+    [enqueueBrowser]
+  );
 
   // Keyboard play controls
   useEffect(() => {
@@ -137,52 +278,53 @@ export default function App() {
 
       if (e.code === "ArrowLeft" || e.code === "KeyA") {
         e.preventDefault();
-        sendWs({ type: "step", action: 1, with_lens: true });
+        dispatchCmd({ type: "step", action: 1, with_lens: true });
       } else if (e.code === "ArrowRight" || e.code === "KeyD") {
         e.preventDefault();
-        sendWs({ type: "step", action: 2, with_lens: true });
+        dispatchCmd({ type: "step", action: 2, with_lens: true });
       } else if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") {
         e.preventDefault();
-        sendWs({ type: "step", action: 3, with_lens: true });
+        dispatchCmd({ type: "step", action: 3, with_lens: true });
       } else if (e.code === "ArrowDown" || e.code === "KeyS" || e.code === "Period") {
         e.preventDefault();
-        sendWs({ type: "step", action: 0, with_lens: true });
+        dispatchCmd({ type: "step", action: 0, with_lens: true });
       } else if (e.code === "KeyR") {
         e.preventDefault();
-        sendWs({ type: "reset" });
+        dispatchCmd({ type: "reset" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sendWs]);
+  }, [dispatchCmd]);
 
   const handleAlphaChange = (val: number) => {
     setAlpha(val);
     if (alphaTimerRef.current) window.clearTimeout(alphaTimerRef.current);
     alphaTimerRef.current = window.setTimeout(() => {
-      sendWs({
+      dispatchCmd({
         type: "set_alpha",
         alpha: val,
         step_index: step?.step_index,
         with_lens: true,
       });
-    }, 25);
+    }, 35);
   };
 
   const handleReload = async () => {
+    if (engineKind !== "server") return;
     await fetch("/api/reload", { method: "POST" });
-    await loadMetadata();
-    sendWs({ type: "load_probe", probe_id: step?.probe_id || "jump_center" });
+    await loadServerMetadata();
+    dispatchCmd({ type: "load_probe", probe_id: step?.probe_id || "jump_center" });
   };
 
   const handleRunJumpArc = () => {
-    sendWs({ type: "load_probe", probe_id: "jump_center" });
+    dispatchCmd({ type: "load_probe", probe_id: "jump_center" });
     let count = 0;
     const id = window.setInterval(() => {
       count += 1;
-      sendWs({ type: "step", action: 0, with_lens: true });
+      dispatchCmd({ type: "step", action: 0, with_lens: true });
       if (count >= 5) window.clearInterval(id);
-    }, 240);
+    }, 280);
   };
 
   const jumpToXRayHead = (h: FocusedHead) => {
@@ -194,6 +336,14 @@ export default function App() {
   const verdictItems = step?.narration.filter((n) => n.kind === "verdict") ?? [];
   const lensItems = step?.narration.filter((n) => n.kind === "logit_lens") ?? [];
   const attnItems = step?.narration.filter((n) => n.kind === "attention") ?? [];
+
+  const statusText = !wsConnected
+    ? loadingMsg || "Connecting..."
+    : engineKind === "browser"
+    ? "Live · ONNX WASM"
+    : ready
+    ? `Live · ${(health?.device ?? "mps").toUpperCase()}`
+    : "Placeholder Weights";
 
   return (
     <div className="app-shell">
@@ -211,8 +361,8 @@ export default function App() {
             className="select-input"
             value={step?.adapter ?? health?.active_adapter ?? "low_gravity"}
             onChange={(e) => {
-              sendWs({ type: "select_adapter", adapter: e.target.value });
-              loadMetadata(e.target.value);
+              dispatchCmd({ type: "select_adapter", adapter: e.target.value });
+              if (engineKind === "server") loadServerMetadata(e.target.value);
             }}
           >
             {adapters.map((a) => (
@@ -223,12 +373,8 @@ export default function App() {
           </select>
 
           <span className="status-pill mono">
-            <span className={`status-dot ${!wsConnected ? "err" : ready ? "" : "warn"}`} />
-            {!wsConnected
-              ? "Disconnected"
-              : ready
-              ? `Live · ${(health?.device ?? "mps").toUpperCase()}`
-              : "Placeholder Weights"}
+            <span className={`status-dot ${!wsConnected ? "warn" : ready ? "" : "warn"}`} />
+            {statusText}
           </span>
 
           <span className="status-pill mono">
@@ -268,7 +414,7 @@ export default function App() {
         </div>
       </nav>
 
-      {!ready && (
+      {engineKind === "server" && !ready && (
         <div className="notice-banner">
           <span>
             <strong>Awaiting trained checkpoints.</strong> Unpack{" "}
@@ -310,7 +456,6 @@ export default function App() {
             <code className="inline-code">1.5</code>).
           </p>
 
-          {/* Live Step Behavioral Verdict */}
           {verdictItems.map((item, idx) => (
             <article key={idx} className="narr-card verdict">
               <div className="narr-card-head">
@@ -323,14 +468,13 @@ export default function App() {
             </article>
           ))}
 
-          {/* Guided Interactive Experiments */}
           <div className="try-box">
             <div className="try-label mono">Guided Experiments · Click to Run</div>
             <div className="try-actions">
               <button
                 className="btn"
                 onClick={() => {
-                  sendWs({ type: "set_mode", mode: "imagination" });
+                  dispatchCmd({ type: "set_mode", mode: "imagination" });
                   handleAlphaChange(1.0);
                   handleRunJumpArc();
                 }}
@@ -340,8 +484,8 @@ export default function App() {
               <button
                 className="btn"
                 onClick={() => {
-                  sendWs({ type: "set_mode", mode: "anchored" });
-                  sendWs({ type: "load_probe", probe_id: "floor_walk_right" });
+                  dispatchCmd({ type: "set_mode", mode: "anchored" });
+                  dispatchCmd({ type: "load_probe", probe_id: "floor_walk_right" });
                 }}
               >
                 2. Test Floor Invariance Control
@@ -349,7 +493,7 @@ export default function App() {
               <button
                 className="btn"
                 onClick={() => {
-                  sendWs({ type: "set_mode", mode: "imagination" });
+                  dispatchCmd({ type: "set_mode", mode: "imagination" });
                   handleAlphaChange(1.5);
                   handleRunJumpArc();
                 }}
@@ -374,14 +518,14 @@ export default function App() {
             hoveredPatch={hoveredPatch}
             onAlphaChange={handleAlphaChange}
             onViewModeChange={setViewMode}
-            onModeChange={(m) => sendWs({ type: "set_mode", mode: m })}
-            onStepAction={(act) => sendWs({ type: "step", action: act, with_lens: true })}
-            onLoadProbe={(id) => sendWs({ type: "load_probe", probe_id: id })}
-            onReset={() => sendWs({ type: "reset" })}
-            onScrub={(idx) => sendWs({ type: "scrub", step_index: idx })}
+            onModeChange={(m) => dispatchCmd({ type: "set_mode", mode: m })}
+            onStepAction={(act) => dispatchCmd({ type: "step", action: act, with_lens: true })}
+            onLoadProbe={(id) => dispatchCmd({ type: "load_probe", probe_id: id })}
+            onReset={() => dispatchCmd({ type: "reset" })}
+            onScrub={(idx) => dispatchCmd({ type: "scrub", step_index: idx })}
             onHoverPatch={setHoveredPatch}
             onClickPatch={(patch) =>
-              sendWs({ type: "inspect", step_index: step?.step_index, query_patch: patch })
+              dispatchCmd({ type: "inspect", step_index: step?.step_index, query_patch: patch })
             }
             onRunJumpArc={handleRunJumpArc}
           />
@@ -405,9 +549,9 @@ export default function App() {
           <p className="prose-p">
             Hover any cell in the <strong>6×4 Head Matrix</strong> on the right to see where that
             head shifted its spatial attention (<span className="dir-pos">sage = gained</span>,{" "}
-            <span className="dir-neg">crimson = lost</span>) across both <code className="inline-code">t</code>{" "}
-            and <code className="inline-code">t−1</code>. Click a citation badge below to lock onto
-            the most active heads for the current step:
+            <span className="dir-neg">crimson = lost</span>) across both{" "}
+            <code className="inline-code">t</code> and <code className="inline-code">t−1</code>.
+            Click a citation badge below to lock onto the most active heads for the current step:
           </p>
 
           {attnItems.map((item, idx) => (
@@ -452,7 +596,7 @@ export default function App() {
             onAttnModeChange={setAttnMode}
             onAttnSourceChange={setAttnSource}
             onToggleOverlay={() => setShowAttentionOverlay((v) => !v)}
-            onClearPatchLock={() => sendWs({ type: "inspect", step_index: step?.step_index })}
+            onClearPatchLock={() => dispatchCmd({ type: "inspect", step_index: step?.step_index })}
           />
         </div>
       </section>

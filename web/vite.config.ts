@@ -6,6 +6,9 @@ const apiTarget = process.env.VITE_API_TARGET || "http://127.0.0.1:8000";
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: {
+    exclude: ["onnxruntime-web"],
+  },
   server: {
     fs: {
       allow: [path.resolve(__dirname, "..")],

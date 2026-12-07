@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#0E121E"/>
+  <path d="M8 0v32M16 0v32M24 0v32M0 8h32M0 16h32M0 24h32" stroke="#1E2840" stroke-width="1"/>
+  <rect x="0" y="27" width="32" height="5" fill="#36445C"/>
+  <rect x="0" y="27" width="32" height="1" fill="#80A8D4"/>
+  <!-- Base ghost sprite (lower) -->
+  <rect x="11" y="18" width="10" height="8" fill="#6E95D0" fill-opacity="0.45" stroke="#6E95D0" stroke-width="1"/>
+  <!-- Low-gravity LoRA sprite (higher) -->
+  <rect x="11" y="7" width="10" height="10" fill="#8C4818"/>
+  <rect x="12" y="8" width="8" height="8" fill="#F8A438"/>
+  <rect x="12" y="8" width="8" height="1.5" fill="#FFE48A"/>
+  <rect x="17" y="10" width="2" height="2" fill="#141826"/>
+  <rect x="0.5" y="0.5" width="31" height="31" fill="none" stroke="#2B4C7E" stroke-width="1"/>
+</svg>
