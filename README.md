@@ -14,8 +14,19 @@ Interactive post-training & mechanistic interpretability playground for discrete
 
 ## Quickstart
 
+### Option A: Train Free on Google Colab (T4 GPU, ~90 seconds — Recommended)
+
+1. Open [notebooks/train_colab.ipynb](https://colab.research.google.com/github/SquareDorito/world-lens/blob/main/notebooks/train_colab.ipynb) in Google Colab (`Runtime` → `Change runtime type` → **T4 GPU** → `Run all`).
+2. When `world_lens_bundle.zip` finishes downloading (~16 MB), unpack it locally:
 ```bash
-# 1. Environment setup (Python 3.11 + PyTorch MPS)
+.venv/bin/python scripts/unpack_colab_bundle.py ~/Downloads/world_lens_bundle.zip
+.venv/bin/pytest
+```
+
+### Option B: Train Locally
+
+```bash
+# 1. Environment setup (Python 3.11 + PyTorch)
 python3.11 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
